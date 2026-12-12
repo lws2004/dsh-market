@@ -56,7 +56,7 @@ export const Config = z.object({
   findPluginCommand: z.boolean().loose(),
   policy: z.string().loose(),
   buildEnv: z.dict(z.any()).loose().extra('default', undefined),
-}).loose()
+}).loose() as any
 
 /**
  * Structural subset of the dsh launcher's public `profileContext` service —
