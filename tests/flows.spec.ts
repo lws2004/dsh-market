@@ -647,6 +647,7 @@ const hot = vi.hoisted(() => ({
   favorites: [] as string[],
   blocked: [] as string[],
   updateExempt: [] as string[],
+  brokenPlugins: undefined as Record<string, { spec: string; reason: string; at: string }> | undefined,
   /** Stands in for the buildEnv line of state.json; undefined = composition. */
   buildEnv: undefined as Record<string, string> | undefined,
   /** The live source the routes installed, so a test can read what a spawn would. */
@@ -682,6 +683,7 @@ vi.mock('../src/hot.ts', async (importOriginal) => ({
     ...(hot.pluginsTab === false ? { pluginsTab: false } : {}),
     notes: hot.notes, favorites: hot.favorites, blocked: hot.blocked,
     updateExempt: hot.updateExempt,
+    ...(hot.brokenPlugins === undefined ? {} : { brokenPlugins: hot.brokenPlugins }),
     buildEnv: hot.buildEnv,
   }),
   // Carries `channel` because the real one does. A stand-in that silently
@@ -697,6 +699,7 @@ vi.mock('../src/hot.ts', async (importOriginal) => ({
     pluginsTab?: boolean
     notes?: Record<string, string>; favorites?: string[]; blocked?: string[]
     updateExempt?: string[]
+    brokenPlugins?: Record<string, { spec: string; reason: string; at: string }>
     buildEnv?: Record<string, string>
   }) => {
     hot.failStateWrite?.()
@@ -717,10 +720,18 @@ vi.mock('../src/hot.ts', async (importOriginal) => ({
     if (Object.prototype.hasOwnProperty.call(state, 'region')) hot.region = state.region
     if (Object.prototype.hasOwnProperty.call(state, 'regionAuto')) hot.regionAuto = state.regionAuto
     if (Object.prototype.hasOwnProperty.call(state, 'githubProxy')) hot.githubProxy = state.githubProxy
+    if (Object.prototype.hasOwnProperty.call(state, 'brokenPlugins')) hot.brokenPlugins = state.brokenPlugins
     if (state.notes !== undefined) hot.notes = state.notes
     if (state.favorites !== undefined) hot.favorites = state.favorites
     if (state.blocked !== undefined) hot.blocked = state.blocked
     if (state.updateExempt !== undefined) hot.updateExempt = state.updateExempt
+  },
+  clearBrokenPluginState: (_dir: string, name: string) => {
+    if (hot.brokenPlugins?.[name] === undefined) return false
+    const next = { ...hot.brokenPlugins }
+    delete next[name]
+    hot.brokenPlugins = Object.keys(next).length > 0 ? next : undefined
+    return true
   },
   listHotMounts: () => [...hot.mounts],
   // Nothing in this fake tree can fail a child; the real tree is covered by hot-activation.spec.ts.
@@ -1048,6 +1059,7 @@ beforeEach(() => {
   hot.favorites = []
   hot.blocked = []
   hot.updateExempt = []
+  hot.brokenPlugins = undefined
   hot.buildEnv = undefined
   hot.buildEnvSource = undefined
   regionProbe.pending = null
@@ -1178,6 +1190,57 @@ describe('flat Desktop host consumers (#553)', () => {
       expect(fake.calls.slice(callsBeforeUpdate).filter(args => args.includes('add'))).toEqual([])
       expect(installedSpec('dsh-loop')).toBe('^1.0.0')
     }
+  })
+})
+
+describe('installed row host requirements (#1406)', () => {
+  const resourcesDescriptor = Object.getOwnPropertyDescriptor(process, 'resourcesPath')
+  afterEach(() => {
+    if (resourcesDescriptor === undefined) delete (process as NodeJS.Process & { resourcesPath?: string }).resourcesPath
+    else Object.defineProperty(process, 'resourcesPath', resourcesDescriptor)
+  })
+
+  it('reads the declaration of the version on disk, not of the release the catalog still lists', async () => {
+    // The catalog is rebuilt daily, so a package installed or updated outside
+    // the market can be ahead of it. The scan answers for the catalog entry's
+    // version; the card shows the profile's. Judging the card by the catalog
+    // flagged a compatible release as incompatible (#1406).
+    const resources = join(home, 'resources')
+    const app = join(resources, 'app')
+    mkdirSync(app, { recursive: true })
+    writeFileSync(join(app, 'package.json'), JSON.stringify({ name: '@deepseek-ai/dsh-desktop', version: '0.1.0-rc.12' }))
+    for (const name of ['dsh-base', 'dsh-web-app', 'dsh-web', 'dsh-settings']) {
+      const dir = join(app, 'node_modules', '@deepseek-ai', name)
+      mkdirSync(dir, { recursive: true })
+      writeFileSync(join(dir, 'package.json'), JSON.stringify({ name: `@deepseek-ai/${name}`, version: '0.1.0-rc.12' }))
+    }
+    Object.defineProperty(process, 'resourcesPath', { value: resources, configurable: true })
+
+    const dir = fake.profileDir
+    writeFileSync(join(dir, 'package.json'), JSON.stringify({
+      dependencies: { 'cost-meter': '1.9.114', 'stale-meter': '1.9.112', 'not-on-disk': '1.0.0' },
+    }))
+    const packages: Array<[string, unknown]> = [
+      // Declares a range this host satisfies.
+      ['cost-meter', { name: 'cost-meter', version: '1.9.114', engines: { dsh: '>=0.1.0-rc.1' } }],
+      // Declares one it does not.
+      ['stale-meter', { name: 'stale-meter', version: '1.9.112', engines: { dsh: '>=0.1.0-rc.20' } }],
+    ]
+    for (const [name, manifest] of packages) {
+      const packageDir = join(dir, 'node_modules', name)
+      mkdirSync(packageDir, { recursive: true })
+      writeFileSync(join(packageDir, 'package.json'), JSON.stringify(manifest))
+    }
+
+    const listed = await bed.dispatch('GET', '/dsh-market/installed')
+    expect(listed.status).toBe(200)
+    expect(listed.json.installedCompatibility).toMatchObject({
+      'cost-meter': { status: 'compatible', basis: 'manifest', requirement: '>=0.1.0-rc.1' },
+      'stale-meter': { status: 'incompatible', basis: 'manifest', requirement: '>=0.1.0-rc.20' },
+    })
+    // Nothing on disk means no version to describe: that row keeps asking the
+    // discovery scan instead of being told about a copy it does not have.
+    expect(listed.json.installedCompatibility['not-on-disk']).toBeUndefined()
   })
 })
 
@@ -2015,6 +2078,40 @@ describe('install flow', () => {
 
     expect(listed.status).toBe(200)
     expect(listed.json.installed['dsh-loop']).toBe('^1.0.0')
+  })
+
+  it('hides DSH Desktop built-ins while keeping catalog dsh-tauri-* plugins on GET /installed (#1761)', async () => {
+    writeFileSync(join(profileDir('web'), 'package.json'), JSON.stringify({
+      dependencies: {
+        'dsh-loop': '^1.0.0',
+        'dsh-tauri': 'link:/app/resources/node_modules/dsh-tauri',
+        'dsh-tauri-archive': 'link:/app/resources/node_modules/dsh-tauri-archive',
+        'dsh-tauri-ui': 'link:/app/resources/node_modules/dsh-tauri-ui',
+        'dsh-tauri-monitor': '^1.0.0',
+        'dsh-tauri-turnrewind': '^0.2.0',
+        'dsh-taiwind': 'link:/app/resources/node_modules/dsh-taiwind',
+        'dsh-taurine': '^1.0.0',
+      },
+      dsh: { profile: { bundles: [
+        'dsh-loop',
+        'dsh-tauri',
+        'dsh-tauri-archive',
+        'dsh-tauri-monitor',
+        'dsh-tauri-turnrewind',
+        'dsh-tauri-ui',
+        'dsh-taiwind',
+      ] } },
+    }))
+
+    const listed = await bed.dispatch('GET', '/dsh-market/installed')
+
+    expect(listed.status).toBe(200)
+    expect(Object.keys(listed.json.installed).sort()).toEqual([
+      'dsh-loop', 'dsh-taiwind', 'dsh-tauri-monitor', 'dsh-tauri-turnrewind', 'dsh-taurine',
+    ])
+    expect(listed.json.bundles).toEqual([
+      'dsh-loop', 'dsh-tauri-monitor', 'dsh-tauri-turnrewind', 'dsh-taiwind',
+    ])
   })
 
   it('treats an install as success when pnpm wrote then the host boot hit EADDRINUSE (#975)', async () => {

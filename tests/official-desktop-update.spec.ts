@@ -712,6 +712,113 @@ describe('every way the in-place update can fail says what happened and what to 
     }
   })
 
+  it('a removal the host calls failed after pnpm already dropped the plugin is a missing plugin, not untouched', async () => {
+    // Seen on dsh 0.3.0-rc.1 with a hoisted profile: pnpm removed the
+    // dependency, pruned a nested dependency another bundle still imported,
+    // and the host's reload then failed — `the host answered at step
+    // remove/remove: failed (operation-error) — ... did not activate ...
+    // Cannot find module '.../axios/node_modules/https-proxy-agent/...'`.
+    // The market called that untouched and settled the record, so nothing put
+    // the plugin back on the next start.
+    const dir = profile()
+    const service = host({
+      update: vi.fn(async () => {
+        // What pnpm left behind: neither declared nor on disk.
+        writeFileSync(join(dir, 'package.json'), JSON.stringify({ dependencies: {}, dsh: { profile: { bundles: [] } } }))
+        rmSync(join(dir, 'node_modules', 'example'), { recursive: true, force: true })
+        return updated({
+          step: 'remove',
+          result: {
+            application: 'failed',
+            changed: false,
+            stage: 'remove',
+            target: 'example',
+            error: { code: 'operation-error', diagnostic: 'dsh: warning: 1 entry did not activate' },
+          },
+        })
+      }),
+    })
+    const runtime = createOfficialDesktopRuntime(() => service, 'desktop', dir)
+    try {
+      const result = await runtime.runPlugin('desktop', ['add', 'example@2.0.0'])
+      expect(result.exitCode).not.toBe(0)
+      expect(result.repairOnRestart).toBe(true)
+      expect(result.wroteNothing).toBe(false)
+      expect(result.stderr).toContain('这个插件现在是缺的')
+      expect(service.installBundle).not.toHaveBeenCalled()
+      expect(journalOf(dir).list()).toMatchObject([{ name: 'example', to: '1.0.0', spec: 'example@1.0.0' }])
+      expect(exportLogs({})).toContain('no longer installed and declared')
+    } finally {
+      await runtime.dispose()
+    }
+  })
+
+  it('a removal that failed and left the plugin installed stays untouched, with no repair record', async () => {
+    const { result, dir } = await failWith(updated({
+      step: 'remove',
+      result: failed({ stage: 'remove', error: { code: 'operation-error' } }),
+    }))
+    expect(result.repairOnRestart).toBeUndefined()
+    expect(result.wroteNothing).toBe(true)
+    expect(journalOf(dir).list()).toEqual([])
+  })
+
+  // The desktop host's removeBundle writes the `dsh.profile.bundles` row out
+  // before it checks `bundle-in-use` (#935) and before `pnpm remove` runs
+  // (#1323). Either failure leaves the package installed and declared with
+  // only that row gone — not the missing plugin of #1397.
+  const dropBundleRow = (dir: string) =>
+    writeFileSync(join(dir, 'package.json'), JSON.stringify({ dependencies: { example: '1.0.0' }, dsh: { profile: { bundles: [] } } }))
+
+  it('a bundle-in-use refusal after the host dropped only the bundle row still asks for a restart, with no repair record', async () => {
+    const dir = profile()
+    const service = host()
+    service.updateBundle
+      .mockResolvedValueOnce(updated({ result: { application: 'restart-required', changed: true, stage: 'enable', target: 'example', packageResult: { exitCode: 0, output: 'done' } } }))
+      .mockImplementationOnce(async () => {
+        dropBundleRow(dir)
+        return updated({ step: 'remove', result: { application: 'failed', changed: false, stage: 'remove', target: 'example', error: { code: 'bundle-in-use' } } })
+      })
+    const runtime = createOfficialDesktopRuntime(() => service, 'desktop', dir)
+    try {
+      await runtime.runPlugin('desktop', ['add', 'example@2.0.0'])
+      const second = await runtime.runPlugin('desktop', ['add', 'example@3.0.0'])
+      expect(second.needsRestart).toBe(true)
+      expect(second.wroteNothing).toBe(true)
+      expect(second.repairOnRestart).toBeUndefined()
+      expect(second.stderr).toContain('重启后再点')
+      expect(second.stderr).not.toContain('这个插件现在是缺的')
+      expect(journalOf(dir).list()).toEqual([])
+    } finally {
+      await runtime.dispose()
+    }
+  })
+
+  it('a pnpm remove that failed after the host dropped only the bundle row stays untouched and keeps its reason', async () => {
+    const dir = profile()
+    const service = host({
+      update: vi.fn(async () => {
+        dropBundleRow(dir)
+        return updated({
+          step: 'remove',
+          result: failed({ stage: 'remove', error: { code: 'operation-error', diagnostic: 'ERR_PNPM_FETCH_FAIL could not reach the registry' } }),
+        })
+      }),
+    })
+    const runtime = createOfficialDesktopRuntime(() => service, 'desktop', dir)
+    try {
+      const result = await runtime.runPlugin('desktop', ['add', 'example@2.0.0'])
+      expect(result.exitCode).not.toBe(0)
+      expect(result.repairOnRestart).toBeUndefined()
+      expect(result.wroteNothing).toBe(true)
+      expect(result.stderr).toContain('ERR_PNPM_FETCH_FAIL')
+      expect(result.stderr).not.toContain('这个插件现在是缺的')
+      expect(journalOf(dir).list()).toEqual([])
+    } finally {
+      await runtime.dispose()
+    }
+  })
+
   it('a call that throws before it changed anything is not left as a pending update', async () => {
     const dir = profile()
     const service = host({ update: vi.fn(async () => { throw Object.assign(new Error('unavailable'), { code: 'PLUGIN_MANAGER_UNAVAILABLE' }) }) })
@@ -834,6 +941,61 @@ describe('a Git bundle', () => {
     try {
       await runtime.runPlugin('desktop', ['add', `github:o/r#${sha2}`])
       expect(service.updateBundle).toHaveBeenCalledTimes(1)
+    } finally {
+      await runtime.dispose()
+    }
+  })
+
+  it('keeps the Git source in the record that has to put the build back', async () => {
+    // The record is the only thing that survives the removal, and a Git
+    // build's version names nothing on the registry: `gitplug@1.1.0` asks
+    // npm for a release that was never published, so the restore failed on
+    // every start and the repair task stayed in the panel. The Git pin is
+    // the target that can put the build back.
+    const dir = profile('1.0.0', 'gitplug')
+    let during: unknown[] = []
+    const service = host({
+      rows: [gitRow()],
+      update: vi.fn(async () => {
+        during = journalOf(dir).list()
+        return updated({ from: '1.0.0', to: '1.1.0', result: { ...ok, changed: true, stage: 'enable', target: 'gitplug' } })
+      }),
+    })
+    const runtime = createOfficialDesktopRuntime(() => service, 'desktop', dir, null, { gitVersionAt: async () => '1.1.0' })
+    try {
+      await expect(runtime.runPlugin('desktop', ['add', `github:o/r#${sha2}`])).resolves.toMatchObject({ exitCode: 0 })
+      expect(during).toMatchObject([{ name: 'gitplug', from: '1.0.0', to: '1.1.0', source: `github:o/r#${sha2}` }])
+      expect((during[0] as { source?: string }).source).not.toBe('gitplug@1.1.0')
+    } finally {
+      await runtime.dispose()
+    }
+  })
+
+  it('clears the leftover record of that package once a Git update settles', async () => {
+    // A Git target names a repository, not a package, so the record has to be
+    // filed under the package name. When it was filed under the target
+    // instead, the record of an earlier failure survived the update that
+    // finished the work and kept showing a repair task for finished work.
+    const dir = profile('1.0.0', 'gitplug')
+    // A Git bundle is declared as a Git pin: that is what tells the market
+    // which package the repository produced.
+    writeFileSync(join(dir, 'package.json'), JSON.stringify({
+      dependencies: { gitplug: `github:o/r#${sha1}` },
+      dsh: { profile: { bundles: ['gitplug'] } },
+    }))
+    const journal = journalOf(dir)
+    journal.begin({ profile: 'desktop', name: 'gitplug', from: '1.0.0', to: '1.1.0', spec: `github:o/r#${sha1}` })
+    expect(journal.list()).toHaveLength(1)
+
+    // A host without `updateBundle` takes the ordinary install path, which
+    // writes no record of its own — so the leftover record is only cleared
+    // if the settled install knows the package name behind the Git target.
+    const service = host({ update: null })
+    const runtime = createOfficialDesktopRuntime(() => service, 'desktop', dir)
+    try {
+      const result = await runtime.runPlugin('desktop', ['add', `github:o/r#${sha2}`])
+      expect(result.exitCode).toBe(0)
+      expect(journal.list()).toEqual([])
     } finally {
       await runtime.dispose()
     }

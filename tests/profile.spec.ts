@@ -89,6 +89,8 @@ describe('readInstalled', () => {
       '@deepseek-ai/dsh-base': 'latest',
       '@deepseek-ai/dsh-web-app': 'latest',
       '@deepseek-ai/dsh-headless': 'latest',
+      '@deepseek-ai/dsh-acp-app': 'latest',
+      '@deepseek-ai/dsh-sdk-app': 'latest',
       // Community plugin published under the official scope (github source).
       '@deepseek-ai/dsh-security-audit': 'github:omdsh-dev/dsh-security-audit',
       dshmarket: '^1.2.3',
@@ -97,6 +99,31 @@ describe('readInstalled', () => {
       'dsh-loop': '^1.0.0',
       '@deepseek-ai/dsh-security-audit': 'github:omdsh-dev/dsh-security-audit',
       dshmarket: '^1.2.3',
+    })
+  })
+
+  it('hides only DSH Desktop built-ins with local specs and keeps catalog dsh-tauri-* plugins (#1761)', () => {
+    writeProfile({ dependencies: {
+      'dsh-loop': '^1.0.0',
+      'dsh-tauri': 'link:/app/resources/node_modules/dsh-tauri',
+      'dsh-tauri-archive': 'file:../resources/node_modules/dsh-tauri-archive',
+      // Same name from an ordinary registry spec is not a desktop built-in.
+      'dsh-tauri-ui': '^1.0.0',
+      // Real community plugins sharing the dsh-tauri-* prefix stay visible.
+      'dsh-tauri-monitor': '^1.0.0',
+      'dsh-tauri-turnrewind': 'github:tensor-x/dsh-tauri-turnrewind',
+      'dsh-taiwind': 'link:/app/resources/node_modules/dsh-taiwind',
+      'dsh-taurine': '^1.0.0',
+      'my-dsh-tauri-plugin': '^1.0.0',
+    } })
+    expect(readInstalled('web')).toEqual({
+      'dsh-loop': '^1.0.0',
+      'dsh-tauri-ui': '^1.0.0',
+      'dsh-tauri-monitor': '^1.0.0',
+      'dsh-tauri-turnrewind': 'github:tensor-x/dsh-tauri-turnrewind',
+      'dsh-taiwind': 'link:/app/resources/node_modules/dsh-taiwind',
+      'dsh-taurine': '^1.0.0',
+      'my-dsh-tauri-plugin': '^1.0.0',
     })
   })
 })

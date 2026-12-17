@@ -13,6 +13,7 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { configurePersistentLog, readPersistentLog } from '../src/log.ts'
+import { readMarketState, writeMarketState } from '../src/hot.ts'
 import { withIdleProfile, withIdleProfileAsync } from '../src/pending-checkout-links.ts'
 import {
   DeadlineExceeded,
@@ -544,6 +545,85 @@ describe('repairing an update a previous start interrupted', () => {
     expect(journal.dismissAbandoned(input.profile, old.name, old.id)).toBe(false)
     expect(journal.list().map(entry => entry.id)).toEqual([fresh.id])
   })
+
+  it('clears a stale brokenPlugins entry when startup repair reinstalls a missing package (#1417)', async () => {
+    const dir = profile()
+    writeMarketState(dir, {
+      disabled: new Set(),
+      groups: {},
+      groupOrder: [],
+      brokenPlugins: {
+        example: { spec: '^1.0.0', reason: 'incomplete-build-locked', at: '2026-12-14T00:00:00.000Z' },
+        other: { spec: '^2.0.0', reason: 'incomplete-build-locked', at: '2026-12-14T00:00:00.000Z' },
+      },
+    })
+    const journal = PendingUpdateJournal.forProfile(dir)
+    journal.begin({ profile: 'desktop', name: 'example', from: '1.0.0', to: '2.0.0', spec: 'example@2.0.0' })
+    const service = manager(async () => {
+      declare(dir, 'example', '^2.0.0')
+      install(dir, 'example', '2.0.0')
+      bundle(dir, 'example')
+      return { application: 'applied' }
+    })
+    const log = join(dir, '.dsh-market', 'log.ndjson')
+    configurePersistentLog(log)
+    try {
+      const report = await repairInterruptedUpdates({ profile: 'desktop', profileDirectory: dir, manager: service })
+      expect(report.reinstalled).toEqual(['example'])
+      expect(readMarketState(dir).brokenPlugins).toEqual({
+        other: { spec: '^2.0.0', reason: 'incomplete-build-locked', at: '2026-12-14T00:00:00.000Z' },
+      })
+      expect(readPersistentLog(log).join('\n')).toContain('update-reinstalled')
+    } finally {
+      configurePersistentLog(null)
+    }
+  })
+
+  it('clears a stale brokenPlugins entry when startup repair restores a missing bundle registration (#1417)', async () => {
+    const dir = profile()
+    // Package is declared and on disk, so alreadyPresent is true, but it is
+    // missing from dsh.profile.bundles and hits the second reinstall branch.
+    declare(dir, 'example', '^2.0.0')
+    install(dir, 'example', '2.0.0', { bundle: { entries: ['dist/index.js'] } })
+    writeMarketState(dir, {
+      disabled: new Set(),
+      groups: {},
+      groupOrder: [],
+      brokenPlugins: {
+        example: { spec: '^1.0.0', reason: 'incomplete-build-locked', at: '2026-12-14T00:00:00.000Z' },
+      },
+    })
+    const journal = PendingUpdateJournal.forProfile(dir)
+    journal.begin({ profile: 'desktop', name: 'example', from: '1.0.0', to: '2.0.0', spec: 'example@2.0.0' })
+    const service = manager(async () => {
+      bundle(dir, 'example')
+      return { application: 'applied' }
+    })
+
+    const report = await repairInterruptedUpdates({ profile: 'desktop', profileDirectory: dir, manager: service })
+    expect(report.reinstalled).toEqual(['example'])
+    expect(readMarketState(dir).brokenPlugins).toBeUndefined()
+  })
+
+  it('keeps brokenPlugins intact when startup repair fails (#1417)', async () => {
+    const dir = profile()
+    writeMarketState(dir, {
+      disabled: new Set(),
+      groups: {},
+      groupOrder: [],
+      brokenPlugins: {
+        example: { spec: '^1.0.0', reason: 'incomplete-build-locked', at: '2026-12-14T00:00:00.000Z' },
+      },
+    })
+    const journal = PendingUpdateJournal.forProfile(dir)
+    journal.begin({ profile: 'desktop', name: 'example', from: '1.0.0', to: '2.0.0', spec: 'example@2.0.0' })
+    const service = manager(async () => ({ application: 'failed' }))
+
+    const report = await repairInterruptedUpdates({ profile: 'desktop', profileDirectory: dir, manager: service })
+    expect(report.reinstalled).toEqual([])
+    expect(report.failed).toHaveLength(1)
+    expect(readMarketState(dir).brokenPlugins?.example?.reason).toBe('incomplete-build-locked')
+  })
 })
 
 describe('withDeadline', () => {
@@ -553,5 +633,158 @@ describe('withDeadline', () => {
     const settled = expect(waiting).rejects.toBeInstanceOf(DeadlineExceeded)
     await vi.advanceTimersByTimeAsync(1_000)
     await settled
+  })
+})
+
+/**
+ * A plugin that only exists as a Git commit must be restored from Git.
+ *
+ * A repository-only plugin has a version in its package.json that names
+ * nothing on the registry: `name@3.1.0` asks npm for a release that was
+ * never published, so every start-up repair failed with a version that does
+ * not exist, and the red "interrupted update" task never left the panel.
+ *
+ * Two things have to hold for that to stop:
+ *
+ * - the record has to carry the Git source, and the profile's own
+ *   declaration is the last place that source survives (a removal that
+ *   landed took the dependency away with it);
+ * - a profile that holds a settled build again retires the record BY PACKAGE
+ *   NAME, so an older failure's task — which describes work that is already
+ *   done — cannot outlive the update that finished it.
+ */
+describe('restoring a plugin that only exists as a Git commit', () => {
+  const sha = 'a'.repeat(40)
+  const gitSpec = `github:o/r#${sha}`
+
+  it('reinstalls from the Git source the record kept, not from a registry version', async () => {
+    const dir = profile()
+    const journal = PendingUpdateJournal.forProfile(dir)
+    journal.begin({
+      profile: 'desktop',
+      name: 'gitplug',
+      from: '1.0.0',
+      to: '2.0.0',
+      spec: 'gitplug@2.0.0',
+      source: gitSpec,
+    })
+
+    const service = manager(async () => {
+      install(dir, 'gitplug', '2.0.0')
+      declare(dir, 'gitplug')
+      return { application: 'applied' }
+    })
+    const report = await repairInterruptedUpdates({ profile: 'desktop', profileDirectory: dir, manager: service })
+
+    // The Git pin is the only target that can put this build back.
+    expect(service.installBundle).toHaveBeenCalledWith(gitSpec, { requestId: expect.any(String) })
+    expect(service.installBundle).not.toHaveBeenCalledWith('gitplug@2.0.0', expect.anything())
+    expect(report.reinstalled).toEqual(['gitplug'])
+    expect(journal.list()).toEqual([])
+  })
+
+  it('falls back to the Git pin the profile manifest declares when the record has none', async () => {
+    const dir = profile()
+    // A removal that landed takes the declaration away with it, so the
+    // manifest is the last place the source survives — and the record is
+    // written before that removal, which is why it can be older.
+    declare(dir, 'gitplug', gitSpec)
+    const journal = PendingUpdateJournal.forProfile(dir)
+    journal.begin({ profile: 'desktop', name: 'gitplug', from: '1.0.0', to: '2.0.0', spec: 'gitplug@2.0.0' })
+
+    const service = manager(async () => {
+      install(dir, 'gitplug', '2.0.0')
+      return { application: 'applied' }
+    })
+    const report = await repairInterruptedUpdates({ profile: 'desktop', profileDirectory: dir, manager: service })
+
+    expect(service.installBundle).toHaveBeenCalledWith(gitSpec, { requestId: expect.any(String) })
+    expect(report.reinstalled).toEqual(['gitplug'])
+    expect(journal.list()).toEqual([])
+  })
+
+  it('retires every record for the package once the profile holds a settled build again', async () => {
+    const dir = profile()
+    // The settled shape: the build is on disk, the profile declares it, and
+    // a bundle-layer package is listed as one.
+    install(dir, 'gitplug', '1.1.0', { bundle: {} })
+    declare(dir, 'gitplug')
+    bundle(dir, 'gitplug')
+    // Two records under ONE package name: an older failure and the update
+    // that followed it. `begin` upserts by name, so the journal is written
+    // the way an interrupted run left it.
+    mkdirSync(join(dir, '.dsh-market'), { recursive: true })
+    writeFileSync(pendingUpdatesFile(dir), JSON.stringify({
+      version: 1,
+      operations: [
+        {
+          id: 'rec-new', profile: 'desktop', name: 'gitplug', from: '1.0.0', to: '1.1.0',
+          spec: 'gitplug@1.1.0', source: gitSpec, step: 'installing', attempts: 0,
+          startedAt: '2026-01-01T00:00:00.000Z',
+        },
+        {
+          id: 'rec-old', profile: 'desktop', name: 'gitplug', from: '1.0.0', to: '2.0.0',
+          spec: 'gitplug@2.0.0', step: 'removing', attempts: MAX_AUTO_REPAIR_ATTEMPTS,
+          startedAt: '2026-01-01T00:00:00.000Z',
+        },
+      ],
+    }, null, 2))
+    const journal = PendingUpdateJournal.forProfile(dir)
+
+    const service = manager(async () => {
+      throw new Error('the profile already holds the settled build')
+    })
+    const report = await repairInterruptedUpdates({ profile: 'desktop', profileDirectory: dir, manager: service })
+
+    expect(service.installBundle).not.toHaveBeenCalled()
+    expect(report.finished).toEqual(['gitplug'])
+    // The old record is spent too: the package is whole, so nothing about it
+    // is left to report as pending.
+    expect(report.abandoned).toEqual([])
+    expect(report.failed).toEqual([])
+    expect(journal.list()).toEqual([])
+  })
+
+  it('clears an old record when the profile already holds a newer, composed build', async () => {
+    const dir = profile()
+    // The settled shape: the build is on disk, the profile declares it, and
+    // a bundle-layer package is listed as one.
+    install(dir, 'gitplug', '1.1.0', { bundle: {} })
+    declare(dir, 'gitplug')
+    bundle(dir, 'gitplug')
+    // The interrupted update targeted the version that is already there; a
+    // later update has since moved past it. The OLDER failure's record is
+    // still filed under the same package name — and that record is the one
+    // that used to outlive the update that finished the work.
+    mkdirSync(join(dir, '.dsh-market'), { recursive: true })
+    writeFileSync(pendingUpdatesFile(dir), JSON.stringify({
+      version: 1,
+      operations: [
+        {
+          id: 'rec-new', profile: 'desktop', name: 'gitplug', from: '1.0.0', to: '1.0.0',
+          spec: 'gitplug@1.0.0', source: gitSpec, step: 'installing', attempts: 0,
+          startedAt: '2026-01-01T00:00:00.000Z',
+        },
+        {
+          id: 'rec-old', profile: 'desktop', name: 'gitplug', from: '1.0.0', to: '2.0.0',
+          spec: 'gitplug@2.0.0', step: 'removing', attempts: MAX_AUTO_REPAIR_ATTEMPTS,
+          startedAt: '2026-01-01T00:00:00.000Z',
+        },
+      ],
+    }, null, 2))
+    const journal = PendingUpdateJournal.forProfile(dir)
+
+    const service = manager(async () => {
+      throw new Error('nothing is missing, so nothing may be reinstalled')
+    })
+    const report = await repairInterruptedUpdates({ profile: 'desktop', profileDirectory: dir, manager: service })
+
+    expect(service.installBundle).not.toHaveBeenCalled()
+    expect(report.finished).toEqual(['gitplug'])
+    // The old record is spent too: the package is whole, so nothing about it
+    // is left to report as pending.
+    expect(report.abandoned).toEqual([])
+    expect(report.failed).toEqual([])
+    expect(journal.list()).toEqual([])
   })
 })
